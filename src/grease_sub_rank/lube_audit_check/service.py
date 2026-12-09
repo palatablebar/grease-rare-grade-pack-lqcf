@@ -33,10 +33,14 @@ class AuditJournal:
         self._conn: Optional[sqlite3.Connection] = None
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-            self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=15.0)
             self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA busy_timeout=15000;")
             with self._conn:
-                self._conn.execute("PRAGMA journal_mode=WAL;")
+                try:
+                    self._conn.execute("PRAGMA journal_mode=WAL;")
+                except sqlite3.OperationalError:
+                    pass
                 self._conn.execute(
                     "CREATE TABLE IF NOT EXISTS lube_audit_reports ("
                     "entry_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT NOT NULL, "

@@ -15,12 +15,16 @@ from grease_sub_rank.grease_rule_wal.contracts import RuleNotFoundError, Version
 from grease_sub_rank.grease_rule_wal.service import RuleLedgerStore
 from grease_sub_rank.lube_audit_check.service import AuditJournal, build_audit_overview
 from grease_sub_rank.lube_query_batch.contracts import BatchValidationError
+from grease_sub_rank.sample_package import run_sample_package
+from grease_sub_rank.sample_package.contracts import PackageNotFoundError, SamplePackageError
 
 ROUTE_TABLE: Tuple[Dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Service health and active rule status"},
     {"method": "GET", "path": "/routes", "summary": "List registered HTTP endpoints"},
     {"method": "GET", "path": "/api/v1/grease/state", "summary": "Inspect active rule version, checkpoints, and frozen batches"},
     {"method": "POST", "path": "/api/v1/grease/batches", "summary": "Ingest, parity-verify, score, gate, and commit a grease substitute batch"},
+    {"method": "POST", "path": "/api/v1/grease/order-board", "summary": "Load a sample package and deliver the whole-order substitute board with adjacent-grade fill adjudication"},
+    {"method": "POST", "path": "/api/v1/grease/sample-package/run", "summary": "Alias of /api/v1/grease/order-board (sample package entry)"},
     {"method": "POST", "path": "/api/v1/grease/policies/rollback", "summary": "Roll back active thickener/scaling rule version and freeze stale batches"},
     {"method": "GET", "path": "/api/v1/grease/audit", "summary": "Fetch reconciliation summary and audit journal"},
 )
@@ -74,6 +78,13 @@ class GreaseServiceContext:
 
         if verb == "POST" and path == "/api/v1/grease/batches":
             return self._handle_post_batch(body)
+
+        if verb == "POST" and path in {
+            "/api/v1/grease/order-board",
+            "/api/v1/grease/sample-package/run",
+            "/api/v1/grease/run",
+        }:
+            return self._handle_post_order_board(body)
 
         if verb == "POST" and path == "/api/v1/grease/policies/rollback":
             return self._handle_post_rollback(body)
@@ -159,6 +170,56 @@ class GreaseServiceContext:
                 expected_version=expected_version,
             )
             return HTTPStatus.OK, result
+        except BatchValidationError as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": "validation_error", "detail": str(exc)}
+        except VersionConflictError as exc:
+            return HTTPStatus.CONFLICT, {"error": "version_conflict", "detail": str(exc)}
+
+    def _handle_post_order_board(self, body: bytes) -> Tuple[int, Dict[str, Any]]:
+        """Run the sample-package -> whole-order board entry point."""
+        try:
+            payload = self._parse_json_body(body)
+            package_source: Any
+            if payload.get("package_path"):
+                package_source = str(payload["package_path"])
+            elif isinstance(payload.get("package"), (dict, list)):
+                package_source = payload["package"]
+            elif isinstance(payload.get("records"), list):
+                package_source = payload
+            else:
+                raise BatchValidationError(
+                    "Provide package_path (server-side path), package (inline object/list), or records list"
+                )
+
+            policy: Dict[str, Any] = {}
+            for key in (
+                "min_direct_samples", "adjacent_radius", "borrow_strength", "top_k",
+                "extreme_scale_threshold", "strict_records",
+            ):
+                if key in payload and payload[key] is not None:
+                    policy[key] = payload[key]
+            if isinstance(payload.get("policy"), dict):
+                policy.update(payload["policy"])
+
+            output_path = payload.get("output_path")
+            report = run_sample_package(
+                package=package_source,
+                output_path=str(output_path) if output_path else None,
+                store=self.store,
+                policy=policy or None,
+                order_id=payload.get("order_id"),
+                cutoff_ts=int(payload["cutoff_ts"]) if payload.get("cutoff_ts") is not None else None,
+                top_k=int(payload["top_k"]) if payload.get("top_k") is not None else None,
+                measure_perf=bool(payload.get("measure_perf", True)),
+                write_csv=bool(payload.get("write_csv", True)),
+                publish=bool(payload.get("publish", True)),
+                strict=bool(payload["strict"]) if "strict" in payload else None,
+            )
+            return HTTPStatus.OK, report.to_dict()
+        except PackageNotFoundError as exc:
+            return HTTPStatus.NOT_FOUND, {"error": "package_not_found", "detail": str(exc)}
+        except SamplePackageError as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": "sample_package_error", "detail": str(exc)}
         except BatchValidationError as exc:
             return HTTPStatus.BAD_REQUEST, {"error": "validation_error", "detail": str(exc)}
         except VersionConflictError as exc:

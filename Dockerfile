@@ -13,6 +13,8 @@ COPY pyproject.toml requirements.txt README.md ./
 COPY src ./src
 COPY docs ./docs
 COPY tests ./tests
+COPY samples ./samples
+COPY scripts ./scripts
 
 EXPOSE 8000
 

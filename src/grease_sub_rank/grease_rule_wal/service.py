@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -14,6 +16,7 @@ from grease_sub_rank.grease_rule_wal.contracts import (
     DEFAULT_FEATURE_OFFSETS,
     DEFAULT_FEATURE_SCALES,
     DEFAULT_THICKENER_BANS,
+    BoardPublicationReceipt,
     CheckpointSnapshot,
     CommitReceipt,
     RollbackOutcome,
@@ -25,6 +28,31 @@ from grease_sub_rank.grease_rule_wal.contracts import (
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+@contextmanager
+def _ledger_init_lock(db_path: str):
+    """Cross-process exclusive lock guarding first-time ledger seeding.
+
+    In-process threads each own a ``RuleLedgerStore`` with a per-store RLock, so
+    the SQLite primary keys plus this file lock are what make concurrent
+    processes/threads initializing one file converge on a single baseline rule.
+    """
+    if db_path == ":memory:":
+        yield
+        return
+    lock_path = Path(db_path + ".init.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        handle.close()
 
 
 def _checkpoint_digest(version_id: int, step_index: int, weights: Sequence[float], accum_loss: float) -> str:
@@ -40,12 +68,19 @@ class RuleLedgerStore:
         self._lock = threading.RLock()
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=15.0)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout=15000;")
         with self._conn:
             if self.db_path != ":memory:":
-                self._conn.execute("PRAGMA journal_mode=WAL;")
-                self._conn.execute("PRAGMA synchronous=NORMAL;")
+                # Concurrent first-openers can race the WAL conversion; the
+                # persistent WAL mode is a nicety, not a correctness requirement
+                # (primary-key idempotency + busy timeout cover the race).
+                try:
+                    self._conn.execute("PRAGMA journal_mode=WAL;")
+                    self._conn.execute("PRAGMA synchronous=NORMAL;")
+                except sqlite3.OperationalError:
+                    pass
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(
                 """
@@ -65,6 +100,11 @@ class RuleLedgerStore:
                     status TEXT NOT NULL, item_count INTEGER NOT NULL, weight_sum REAL NOT NULL,
                     checkpoint_hash TEXT NOT NULL, created_at TEXT NOT NULL,
                     FOREIGN KEY (version_id) REFERENCES rule_versions(version_id));
+                CREATE TABLE IF NOT EXISTS order_board_publications (
+                    commit_key TEXT PRIMARY KEY, order_id TEXT NOT NULL, package_digest TEXT NOT NULL,
+                    board_digest TEXT NOT NULL, board_path TEXT NOT NULL,
+                    candidate_count INTEGER NOT NULL, status TEXT NOT NULL,
+                    replay_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS retracted_batches (
                     batch_id TEXT PRIMARY KEY, reason TEXT NOT NULL, retracted_at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS policy_events (
@@ -73,7 +113,14 @@ class RuleLedgerStore:
                 """
             )
         if self._conn.execute("SELECT COUNT(*) FROM rule_versions").fetchone()[0] == 0:
-            self._insert_rule_row("nlgi-baseline-v1", DEFAULT_FEATURE_OFFSETS, DEFAULT_FEATURE_SCALES, DEFAULT_THICKENER_BANS, 0.96, 5.0, 1e-9, True)
+            if self.db_path == ":memory:":
+                self._insert_rule_row("nlgi-baseline-v1", DEFAULT_FEATURE_OFFSETS, DEFAULT_FEATURE_SCALES, DEFAULT_THICKENER_BANS, 0.96, 5.0, 1e-9, True)
+            else:
+                # Re-check under the cross-process init lock: concurrent stores
+                # opening a fresh file must seed exactly one baseline version.
+                with _ledger_init_lock(self.db_path):
+                    if self._conn.execute("SELECT COUNT(*) FROM rule_versions").fetchone()[0] == 0:
+                        self._insert_rule_row("nlgi-baseline-v1", DEFAULT_FEATURE_OFFSETS, DEFAULT_FEATURE_SCALES, DEFAULT_THICKENER_BANS, 0.96, 5.0, 1e-9, True)
 
     def _insert_rule_row(
         self, rule_tag: str, offsets: Mapping[str, float], scales: Mapping[str, float],
@@ -197,12 +244,90 @@ class RuleLedgerStore:
             if int(expected_version) != active.version_id:
                 raise VersionConflictError(f"Stale rule version {expected_version}; active is {active.version_id}")
             now = _utc_now()
-            with self._conn:
-                self._conn.execute(
-                    "INSERT INTO batch_commits (commit_key, batch_id, version_id, status, item_count, weight_sum, checkpoint_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (commit_key, batch_id, active.version_id, status, int(item_count), float(weight_sum), checkpoint_hash, now),
-                )
+            try:
+                with self._conn:
+                    self._conn.execute(
+                        "INSERT INTO batch_commits (commit_key, batch_id, version_id, status, item_count, weight_sum, checkpoint_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (commit_key, batch_id, active.version_id, status, int(item_count), float(weight_sum), checkpoint_hash, now),
+                    )
+            except sqlite3.IntegrityError:
+                # Concurrent rerun raced the SELECT/INSERT; the primary key is
+                # the idempotency boundary, so replay the persisted receipt.
+                row = self._conn.execute("SELECT * FROM batch_commits WHERE commit_key = ?", (commit_key,)).fetchone()
+                if row is None:
+                    raise
+                return CommitReceipt(str(row["commit_key"]), str(row["batch_id"]), int(row["version_id"]), str(row["status"]), int(row["item_count"]), float(row["weight_sum"]), str(row["checkpoint_hash"]), True, str(row["created_at"]))
             return CommitReceipt(commit_key, batch_id, active.version_id, status, int(item_count), float(weight_sum), checkpoint_hash, False, now)
+
+    def commit_board_publication(
+        self,
+        commit_key: str,
+        order_id: str,
+        package_digest: str,
+        board_digest: str,
+        board_path: str,
+        candidate_count: int,
+        status: str = "COMMITTED",
+    ) -> BoardPublicationReceipt:
+        """Publish a whole-order board idempotently; concurrent reruns replay."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM order_board_publications WHERE commit_key = ?", (commit_key,)
+            ).fetchone()
+            if row is not None:
+                with self._conn:
+                    self._conn.execute(
+                        "UPDATE order_board_publications SET replay_count = replay_count + 1 WHERE commit_key = ?",
+                        (commit_key,),
+                    )
+                return BoardPublicationReceipt(
+                    str(row["commit_key"]), str(row["order_id"]), str(row["package_digest"]),
+                    str(row["board_digest"]), str(row["board_path"]), int(row["candidate_count"]),
+                    str(row["status"]), True, int(row["replay_count"]) + 1, str(row["created_at"]),
+                )
+            now = _utc_now()
+            try:
+                with self._conn:
+                    self._conn.execute(
+                        "INSERT INTO order_board_publications (commit_key, order_id, package_digest, board_digest, "
+                        "board_path, candidate_count, status, replay_count, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)",
+                        (commit_key, order_id, package_digest, board_digest, board_path, int(candidate_count), status, now),
+                    )
+            except sqlite3.IntegrityError:
+                row = self._conn.execute(
+                    "SELECT * FROM order_board_publications WHERE commit_key = ?", (commit_key,)
+                ).fetchone()
+                if row is None:
+                    raise
+                with self._conn:
+                    self._conn.execute(
+                        "UPDATE order_board_publications SET replay_count = replay_count + 1 WHERE commit_key = ?",
+                        (commit_key,),
+                    )
+                return BoardPublicationReceipt(
+                    str(row["commit_key"]), str(row["order_id"]), str(row["package_digest"]),
+                    str(row["board_digest"]), str(row["board_path"]), int(row["candidate_count"]),
+                    str(row["status"]), True, int(row["replay_count"]) + 1, str(row["created_at"]),
+                )
+            return BoardPublicationReceipt(
+                commit_key, order_id, package_digest, board_digest, board_path,
+                int(candidate_count), status, False, 0, now,
+            )
+
+    def list_board_publications(self, limit: int = 50) -> List[BoardPublicationReceipt]:
+        """List recent board publication receipts ordered by rowid descending."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM order_board_publications ORDER BY rowid DESC LIMIT ?", (int(limit),)
+            ).fetchall()
+            return [
+                BoardPublicationReceipt(
+                    str(r["commit_key"]), str(r["order_id"]), str(r["package_digest"]),
+                    str(r["board_digest"]), str(r["board_path"]), int(r["candidate_count"]),
+                    str(r["status"]), False, int(r["replay_count"]), str(r["created_at"]),
+                )
+                for r in rows
+            ]
 
     def rollback_to_version(self, target_version_id: int, reason: str = "policy_rollback") -> RollbackOutcome:
         """Roll back active rule version, invalidate newer checkpoints, and freeze stale batches."""

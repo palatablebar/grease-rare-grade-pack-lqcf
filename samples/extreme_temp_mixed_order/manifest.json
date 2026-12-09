@@ -1,0 +1,56 @@
+{
+  "package_format": "grease-sample-package/v1",
+  "order_id": "ORD-EXT-2026-12",
+  "order_name": "极温稀缺脂号·高稠度与常规脂混送整单样本包",
+  "cutoff_ts": 1760000000,
+  "batch_timeline": [
+    "B-2026-09",
+    "B-2026-10",
+    "B-2026-11"
+  ],
+  "policy": {
+    "min_direct_samples": 5,
+    "adjacent_radius": 1,
+    "borrow_strength": 5,
+    "top_k": 0,
+    "extreme_scale_threshold": 50.0
+  },
+  "queries": [
+    {
+      "query_id": "Q-EXT-ORDER-01",
+      "target_thickener": "lithium_complex",
+      "note": "极温稀缺脂号 ET-EXT-900 借入 NLGI-0/NLGI-2 邻档"
+    },
+    {
+      "query_id": "Q-EXT-ORDER-02",
+      "target_thickener": "polyurea",
+      "note": "稀缺聚脲极温脂 ET-PU-EXT 借入 NLGI-00/NLGI-1 邻档"
+    }
+  ],
+  "required_grades": [
+    {
+      "query_id": "Q-EXT-ORDER-01",
+      "grade_code": "ET-EXT-900",
+      "nlgi_shard": "NLGI-1",
+      "target_thickener": "lithium_complex"
+    },
+    {
+      "query_id": "Q-EXT-ORDER-02",
+      "grade_code": "ET-PU-EXT",
+      "nlgi_shard": "NLGI-0",
+      "target_thickener": "polyurea"
+    }
+  ],
+  "isolation": {
+    "compound_excluded": [
+      "lithium_aluminum_compound",
+      "锂铝复配",
+      "li-al-composite blend"
+    ],
+    "zero_variance_excluded": [
+      "GW-ZERO-00",
+      "PU-ZERO"
+    ],
+    "borrow_radius": 1
+  }
+}

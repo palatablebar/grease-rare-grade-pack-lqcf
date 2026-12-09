@@ -95,3 +95,19 @@ class RollbackOutcome:
     invalidated_checkpoints: int
     frozen_batches: Tuple[str, ...]
     reason: str
+
+
+@dataclass(frozen=True)
+class BoardPublicationReceipt:
+    """Idempotent publication record for a sample-package whole-order board."""
+
+    commit_key: str
+    order_id: str
+    package_digest: str
+    board_digest: str
+    board_path: str
+    candidate_count: int
+    status: str
+    replayed: bool
+    replay_count: int
+    created_at: str

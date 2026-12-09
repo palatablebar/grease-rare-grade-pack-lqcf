@@ -8,8 +8,9 @@
 
 ## 2. 子包分层与有向无环依赖
 
-系统划分为 8 个职责独立的领域子包，全部位于 `src/grease_sub_rank/` 下，严格遵循有向无环依赖（仅通过 `__init__.py`、`contracts.py`、`service.py` 暴露门面）：
+系统划分为 9 个职责独立的领域子包，全部位于 `src/grease_sub_rank/` 下，严格遵循有向无环依赖（仅通过 `__init__.py`、`contracts.py`、`service.py` 暴露门面）：
 
+- **`sample_package`**：样本包接入（目录树/JSONL/JSON/CSV/内联）、稠化剂复配标签边界分类、脂号样本充分性健康裁定、相邻 NLGI 档借入范围与隔离边界、收缩补齐画像、健康脂号足量直算对齐、整单连续名次榜单、1.5× 性能预算与 SQLite WAL 幂等发布/原子落盘；`sample_package_board`、`sample_pack`、`order_board`、`substitute_board`、`scarce_grade_fill` 为其兼容性别名门面包。
 - **`lube_query_batch`**：替代查询候选接入、时间窗边界校验、规范排序键生成、微批切分及按 NLGI 稠度分片。
 - **`grease_rule_wal`**：基于 SQLite WAL 的规则版本台账、检查点快照、幂等批次提交、乐观锁校验、版本回滚与迟到批次撤回。
 - **`thickener_mask_norm`**：读取规则版本快照，执行偏移不变特征缩放、零方差除零保护、缺失哨兵掩码、填充槽位零贡献屏蔽及不兼容稠化剂槽位掩码。
